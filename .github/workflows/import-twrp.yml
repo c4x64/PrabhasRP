@@ -1,0 +1,26 @@
+name: import-twrp-f22
+on:
+  push:
+    paths:
+      - '.github/workflows/**'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: fetch TWRP F22 tree
+        run: |
+          git clone --depth 1 --branch twrp_11 \
+            https://github.com/akhil1999/twrp_device_samsung_f22 /tmp/t
+          rsync -a --exclude .git /tmp/t/ ./
+      - name: commit and push
+        run: |
+          git config user.name "twrp-bot"
+          git config user.email "ci@localhost"
+          git add -A -f
+          git commit -m "full TWRP F22 tree (akhil1999 twrp_11, TWRP 3.6.11)" || true
+          git push origin main
