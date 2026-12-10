@@ -20,8 +20,8 @@ jobs:
           python3 -m venv /tmp/venv
           source /tmp/venv/bin/activate
           
-          # Install samloader (modern Samsung firmware downloader)
-          pip install git+https://github.com/samloader/samloader.git
+          # Install samloader3 (MatrixEditor - newer, better CLI, supports IMEI/TAC)
+          pip install git+https://github.com/MatrixEditor/samloader3.git
           
           # lpunpack is provided by android-sdk-libsparse-utils - find and link it (search entire filesystem)
           LPUNPACK_PATH=$(find / -name lpunpack -type f 2>/dev/null | head -1)
@@ -33,7 +33,7 @@ jobs:
           fi
           
           # Verify installations
-          samloader --help
+          samloader3 --help
           if command -v lpunpack &> /dev/null; then
             lpunpack --help
           else
@@ -47,64 +47,34 @@ jobs:
         run: |
           echo "Fetching latest firmware for SM-E225F..."
           
-          # Try multiple region codes for Indian Samsung Galaxy F22 (SM-E225F)
-          # Common CSC codes for India: INS, XID, TTS, VDV, BRI, etc.
-          REGIONS="INS XID TTS VDV BRI XME XEU XSG XEF XSA XSP XFA XFE XSG XID"
+          # Use samloader3 with a known working region for F22
+          # Try INS (India) first with IMEI/TAC generation
+          REGION="INS"
           
-          LATEST_VERSION=""
-          REGION=""
+          # Check for latest version using samloader3
+          echo "=== Checking $REGION region with samloader3 ==="
+          set +e
+          OUTPUT=$(samloader3 -M SM-E225F -R "$REGION" checkupdate 2>&1)
+          RET=$?
+          set -e
+          echo "$OUTPUT"
           
-          for r in $REGIONS; do
-            echo "=== Checking $r region ==="
-            # Don't fail on error - samloader throws exception on 403
+          # Extract version from output
+          LATEST_VERSION=$(echo "$OUTPUT" | grep -i "version\|latest\|available" | tail -1 | grep -oE '[A-Z0-9./_-]+' | head -1)
+          
+          # If checkupdate failed, try to download with auto version detection (*)
+          if [ -z "$LATEST_VERSION" ] || [ $RET -ne 0 ]; then
+            echo "checkupdate failed or no version found, trying download with auto-detect..."
+            echo "=== Downloading latest firmware for SM-E225F $REGION ==="
             set +e
-            OUTPUT=$(samloader -m SM-E225F -r "$r" checkupdate 2>&1)
-            RET=$?
-            set -e
-            echo "$OUTPUT"
-            
-            # Extract version from output (last non-empty line, first word)
-            V=$(echo "$OUTPUT" | grep -v "^$" | tail -1 | awk '{print $1}')
-            
-            # Check if it looks like a version (contains letters/numbers/dots, not an error)
-            if [ -n "$V" ] && [ "$V" != "No" ] && [[ "$V" =~ ^[A-Z0-9./]+$ ]]; then
-              LATEST_VERSION=$V
-              REGION=$r
-              echo "Found version $LATEST_VERSION for region $REGION"
-              break
-            fi
-          done
-          
-          if [ -z "$LATEST_VERSION" ] || [ "$LATEST_VERSION" = "No" ]; then
-            echo "❌ Failed to get firmware version for all tested regions"
-            echo "Trying without region filter (auto-detect)..."
-            set +e
-            OUTPUT=$(samloader -m SM-E225F checkupdate 2>&1)
-            set -e
-            echo "$OUTPUT"
-            LATEST_VERSION=$(echo "$OUTPUT" | grep -v "^$" | tail -1 | awk '{print $1}')
-            if [ -n "$LATEST_VERSION" ] && [ "$LATEST_VERSION" != "No" ]; then
-              echo "Auto-detected version: $LATEST_VERSION"
-            fi
-          fi
-          
-          if [ -z "$LATEST_VERSION" ] || [ "$LATEST_VERSION" = "No" ]; then
-            echo "❌ Failed to get firmware version"
-            exit 1
-          fi
-          
-          echo "Latest version: $LATEST_VERSION (region: $REGION)"
-          
-          # Download the firmware (samloader auto-decrypts)
-          # Note: download may require IMEI, try without first
-          if [ -n "$REGION" ]; then
-            set +e
-            samloader -m SM-E225F -r "$REGION" download -v "$LATEST_VERSION" -O . 2>&1
+            samloader3 -M SM-E225F -R "$REGION" download -v "*" -O . 2>&1
             RET=$?
             set -e
           else
+            echo "Latest version: $LATEST_VERSION (region: $REGION)"
+            echo "=== Downloading firmware version $LATEST_VERSION ==="
             set +e
-            samloader -m SM-E225F download -v "$LATEST_VERSION" -O . 2>&1
+            samloader3 -M SM-E225F -R "$REGION" download -v "$LATEST_VERSION" -O . 2>&1
             RET=$?
             set -e
           fi
