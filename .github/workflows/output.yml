@@ -23,7 +23,15 @@ jobs:
           # Install samloader (modern Samsung firmware downloader)
           pip install git+https://github.com/samloader/samloader.git
           
-          # lpunpack is provided by android-sdk-libsparse-utils (already installed above)
+          # lpunpack is provided by android-sdk-libsparse-utils - find and link it
+          LPUNPACK_PATH=$(find /usr -name lpunpack 2>/dev/null | head -1)
+          if [ -n "$LPUNPACK_PATH" ]; then
+            ln -sf "$LPUNPACK_PATH" /tmp/venv/bin/lpunpack
+            echo "Found lpunpack at: $LPUNPACK_PATH"
+          else
+            echo "WARNING: lpunpack not found in /usr"
+          fi
+          
           # Verify installations
           samloader --help
           lpunpack --help
