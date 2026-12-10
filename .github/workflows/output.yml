@@ -51,11 +51,16 @@ jobs:
           # samloader checkupdate doesn't need IMEI, download does
           # We'll use checkupdate first to get the latest version, then download
           
-          # Get latest firmware version for INS region
+          # Get latest firmware version for INS region - DEBUG: show full output
+          echo "=== Checking INS region ==="
+          samloader -m SM-E225F -r INS checkupdate 2>&1
+          
           LATEST_VERSION=$(samloader -m SM-E225F -r INS checkupdate 2>/dev/null | tail -1 | awk '{print $1}')
           
           if [ -z "$LATEST_VERSION" ] || [ "$LATEST_VERSION" = "No" ]; then
             echo "INS region failed, trying BKD..."
+            echo "=== Checking BKD region ==="
+            samloader -m SM-E225F -r BKD checkupdate 2>&1
             LATEST_VERSION=$(samloader -m SM-E225F -r BKD checkupdate 2>/dev/null | tail -1 | awk '{print $1}')
             REGION="BKD"
           else
@@ -64,6 +69,21 @@ jobs:
           
           if [ -z "$LATEST_VERSION" ] || [ "$LATEST_VERSION" = "No" ]; then
             echo "❌ Failed to get firmware version for both INS and BKD"
+            echo "Trying other common regions for SM-E225F..."
+            for r in XID XME XEU XSG XEF XSA XID; do
+              echo "=== Checking $r region ==="
+              samloader -m SM-E225F -r "$r" checkupdate 2>&1
+              V=$(samloader -m SM-E225F -r "$r" checkupdate 2>/dev/null | tail -1 | awk '{print $1}')
+              if [ -n "$V" ] && [ "$V" != "No" ]; then
+                LATEST_VERSION=$V
+                REGION=$r
+                break
+              fi
+            done
+          fi
+          
+          if [ -z "$LATEST_VERSION" ] || [ "$LATEST_VERSION" = "No" ]; then
+            echo "❌ Failed to get firmware version for all tested regions"
             exit 1
           fi
           
