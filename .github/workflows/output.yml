@@ -21,7 +21,7 @@ jobs:
           source /tmp/venv/bin/activate
           
           # Install samloader3 (MatrixEditor - newer, better CLI, supports IMEI/TAC)
-          pip install rich git+https://github.com/MatrixEditor/samloader3.git
+          pip install rich requests git+https://github.com/MatrixEditor/samloader3.git
           
           # lpunpack is provided by android-sdk-libsparse-utils - find and link it (search entire filesystem)
           LPUNPACK_PATH=$(find / -name lpunpack -type f 2>/dev/null | head -1)
