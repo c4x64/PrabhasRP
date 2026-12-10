@@ -47,53 +47,58 @@ jobs:
         run: |
           echo "Fetching latest firmware for SM-E225F..."
           
-          # Try INS (India) first, if it fails, fallback to BKD (Bangladesh)
-          # samloader checkupdate doesn't need IMEI, download does
-          # We'll use checkupdate first to get the latest version, then download
+          # Try multiple region codes for Indian Samsung Galaxy F22 (SM-E225F)
+          # Common CSC codes for India: INS, XID, TTS, VDV, BRI, etc.
+          REGIONS="INS XID TTS VDV BRI XME XEU XSG XEF XSA XSP XFA XFE XSG XID"
           
-          # Get latest firmware version for INS region - DEBUG: show full output
-          echo "=== Checking INS region ==="
-          samloader -m SM-E225F -r INS checkupdate 2>&1
+          LATEST_VERSION=""
+          REGION=""
           
-          LATEST_VERSION=$(samloader -m SM-E225F -r INS checkupdate 2>/dev/null | tail -1 | awk '{print $1}')
-          
-          if [ -z "$LATEST_VERSION" ] || [ "$LATEST_VERSION" = "No" ]; then
-            echo "INS region failed, trying BKD..."
-            echo "=== Checking BKD region ==="
-            samloader -m SM-E225F -r BKD checkupdate 2>&1
-            LATEST_VERSION=$(samloader -m SM-E225F -r BKD checkupdate 2>/dev/null | tail -1 | awk '{print $1}')
-            REGION="BKD"
-          else
-            REGION="INS"
-          fi
-          
-          if [ -z "$LATEST_VERSION" ] || [ "$LATEST_VERSION" = "No" ]; then
-            echo "❌ Failed to get firmware version for both INS and BKD"
-            echo "Trying other common regions for SM-E225F..."
-            for r in XID XME XEU XSG XEF XSA XID; do
-              echo "=== Checking $r region ==="
-              samloader -m SM-E225F -r "$r" checkupdate 2>&1
-              V=$(samloader -m SM-E225F -r "$r" checkupdate 2>/dev/null | tail -1 | awk '{print $1}')
-              if [ -n "$V" ] && [ "$V" != "No" ]; then
-                LATEST_VERSION=$V
-                REGION=$r
-                break
-              fi
-            done
-          fi
+          for r in $REGIONS; do
+            echo "=== Checking $r region ==="
+            OUTPUT=$(samloader -m SM-E225F -r "$r" checkupdate 2>&1)
+            echo "$OUTPUT"
+            
+            # Extract version from output (last non-empty line, first word)
+            V=$(echo "$OUTPUT" | grep -v "^$" | tail -1 | awk '{print $1}')
+            
+            # Check if it looks like a version (contains letters/numbers/dots, not an error)
+            if [ -n "$V" ] && [ "$V" != "No" ] && [[ "$V" =~ ^[A-Z0-9./]+$ ]]; then
+              LATEST_VERSION=$V
+              REGION=$r
+              echo "Found version $LATEST_VERSION for region $REGION"
+              break
+            fi
+          done
           
           if [ -z "$LATEST_VERSION" ] || [ "$LATEST_VERSION" = "No" ]; then
             echo "❌ Failed to get firmware version for all tested regions"
+            echo "Trying without region filter (auto-detect)..."
+            OUTPUT=$(samloader -m SM-E225F checkupdate 2>&1)
+            echo "$OUTPUT"
+            LATEST_VERSION=$(echo "$OUTPUT" | grep -v "^$" | tail -1 | awk '{print $1}')
+            if [ -n "$LATEST_VERSION" ] && [ "$LATEST_VERSION" != "No" ]; then
+              echo "Auto-detected version: $LATEST_VERSION"
+            fi
+          fi
+          
+          if [ -z "$LATEST_VERSION" ] || [ "$LATEST_VERSION" = "No" ]; then
+            echo "❌ Failed to get firmware version"
             exit 1
           fi
           
           echo "Latest version: $LATEST_VERSION (region: $REGION)"
           
           # Download the firmware (samloader auto-decrypts)
-          samloader -m SM-E225F -r "$REGION" download -v "$LATEST_VERSION" -O .
+          # Note: download may require IMEI, try without first
+          if [ -n "$REGION" ]; then
+            samloader -m SM-E225F -r "$REGION" download -v "$LATEST_VERSION" -O . 2>&1
+          else
+            samloader -m SM-E225F download -v "$LATEST_VERSION" -O . 2>&1
+          fi
           
           # Find the downloaded zip
-          FIRMWARE_ZIP=$(find . -name "SM-E225F_${REGION}_*.zip" -o -name "SM-E225F_${REGION}_*.zip.enc*" | head -n 1)
+          FIRMWARE_ZIP=$(find . -name "SM-E225F_*.zip" -o -name "SM-E225F_*.zip.enc*" | head -n 1)
           
           if [ -z "$FIRMWARE_ZIP" ]; then
             echo "❌ Firmware zip not found"
