@@ -1,157 +1,101 @@
-name: Extract F22 Stock Partitions (Max Compress & Gofile)
+name: Auto-Extract F22 (SM-E225F) & Upload to Gofile
 
 on:
-  workflow_dispatch:
-    inputs:
-      TARGET_DEVICE:
-        description: "Target Device Model (e.g., SM-E225F)"
-        required: true
-        default: "SM-E225F"
-      
-      TARGET_DEVICE_DOWNLOAD_LINK:
-        description: "Direct download link to the Samsung firmware (.zip or .tar.md5)"
-        required: true
-
-      COMPRESSION_LEVEL:
-        description: "Select max compression type"
-        required: true
-        type: choice
-        options:
-          - "7z-Max"
-          - "zstd-Ultra"
-          - "xz-Max"
-        default: "7z-Max"
+  workflow_dispatch: # Just click "Run workflow", no inputs required
 
 jobs:
   extract:
-    name: Extracting Stock Partitions
+    name: Extracting F22 Stock Partitions
     runs-on: ubuntu-22.04
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Set variables
-        run: |
-          echo "TARGET_DEVICE=${{ inputs.TARGET_DEVICE }}" | tee -a "$GITHUB_ENV"
-          echo "FW_LINK=${{ inputs.TARGET_DEVICE_DOWNLOAD_LINK }}" | tee -a "$GITHUB_ENV"
-          echo "COMPRESSION_LEVEL=${{ inputs.COMPRESSION_LEVEL }}" | tee -a "$GITHUB_ENV"
-          
-          echo "WORK_DIR=$(pwd)/WORK" | tee -a "$GITHUB_ENV"
-          echo "OUT_DIR=$(pwd)/OUT" | tee -a "$GITHUB_ENV"
-          
-          mkdir -p "$WORK_DIR" "$OUT_DIR"
-
       - name: Install Dependencies
         run: |
           sudo apt update
           sudo apt install -y p7zip-full lz4 liblz4-1 liblz4-dev libzstd1 libzstd-dev build-essential \
-              android-sdk-libsparse-utils unzip jq curl wget xz-utils zstd pv
+              android-sdk-libsparse-utils unzip jq curl wget xz-utils zstd python3-pip
           
-          # Download prebuilt lpunpack (for dynamic partitions)
-          wget https://github.com/Rprop/aosp15_partition_tools/releases/latest/download/linux_x86_64.zip -O lptools.zip
-          unzip lptools.zip
+          pip install git+https://github.com/samloader/samloader.git
+          
+          # Download prebuilt lpunpack (for extracting system/product from super.img)
+          wget -q https://github.com/Rprop/aosp15_partition_tools/releases/latest/download/linux_x86_64.zip -O lptools.zip
+          unzip -q lptools.zip
           chmod +x lpunpack
           sudo mv lpunpack /usr/local/bin/
 
-      - name: Download Firmware
+      - name: Auto-Download Latest F22 Firmware via Samloader
         run: |
-          echo "Downloading firmware from: $FW_LINK"
-          # Using pv for progress bar just like your Quantum script
-          wget -q --show-progress "$FW_LINK" -O "$WORK_DIR/firmware_package"
-          file "$WORK_DIR/firmware_package"
-
-      - name: Extract Firmware Outer Archive
-        run: |
-          cd "$WORK_DIR"
-          if file firmware_package | grep -q "Zip archive"; then
-            echo "Unzipping archive..."
-            7z x firmware_package
-            FIRMWARE_TAR=$(find . -name "*.tar.md5" -o -name "*.tar" | head -n 1)
-          else
-            FIRMWARE_TAR="firmware_package"
-          fi
+          echo "Fetching latest firmware for SM-E225F (INS)..."
+          # Fetch latest version string
+          VERSION=$(samloader -m SM-E225F -r INS checkupdate)
+          echo "Latest firmware version found: $VERSION"
           
-          echo "Extracting $FIRMWARE_TAR..."
-          tar -xvf "$FIRMWARE_TAR" --ignore-zeros || true
+          echo "Downloading firmware (this may take a few minutes)..."
+          samloader -m SM-E225F -r INS -v "$VERSION" download -O .
+          
+          # Rename to a standard name for extraction
+          mv *.zip firmware.zip || mv *.tar.md5 firmware.zip
+          file firmware.zip
 
       - name: Extract Partitions (boot, system, product)
         run: |
-          cd "$WORK_DIR"
+          mkdir -p OUT_DIR
           
+          echo "Extracting outer archive..."
+          7z x firmware.zip -y
+          
+          # Find the AP file (contains system and boot)
+          AP_TAR=$(find . -name "AP_*.tar.md5" -o -name "AP_*.tar" | head -n 1)
+          echo "Extracting $AP_TAR..."
+          tar -xvf "$AP_TAR" --ignore-zeros
+
           # 1. Extract boot.img
           if [ -f "boot.img.lz4" ]; then
-            echo "Extracting boot.img.lz4..."
-            lz4 -d boot.img.lz4 "$OUT_DIR/boot.img"
+            echo "Decompressing boot.img.lz4..."
+            lz4 -d boot.img.lz4 OUT_DIR/boot.img
           fi
 
-          # 2. Extract super.img (if present, which it is for Android 13)
+          # 2. Extract super.img (Dynamic partitions)
           if [ -f "super.img.lz4" ]; then
-            echo "Extracting super.img.lz4..."
+            echo "Decompressing super.img.lz4..."
             lz4 -d super.img.lz4 super.img
-            echo "Unpacking super.img via lpunpack..."
+            echo "Unpacking super.img..."
             lpunpack super.img
           elif [ -f "super.img" ]; then
-            echo "Unpacking super.img via lpunpack..."
+            echo "Unpacking super.img..."
             lpunpack super.img
           fi
 
-          # 3. Move system.img and product.img to OUT_DIR
-          if [ -f "system.img" ]; then
-            mv system.img "$OUT_DIR/"
-          fi
+          # 3. Move system and product to OUT_DIR
+          [ -f "system.img" ] && mv system.img OUT_DIR/
+          [ -f "product.img" ] && mv product.img OUT_DIR/
           
-          if [ -f "product.img" ]; then
-            mv product.img "$OUT_DIR/"
-          fi
-          
-          # Check if files exist
-          ls -lh "$OUT_DIR"
+          echo "Extracted files:"
+          ls -lh OUT_DIR/
 
-      - name: Maximum Compression
+      - name: Compress with Max 7-Zip (LZMA2 Ultra)
         run: |
-          cd "$OUT_DIR"
-          ZIP_NAME="${TARGET_DEVICE}_Stock_Partitions"
+          cd OUT_DIR
+          echo "Compressing with 7z LZMA2 Ultra (Level 9)..."
+          # -mx=9 (max compression), -mmt=on (use all CPU threads)
+          7z a -t7z -m0=lzma2 -mx=9 -mmt=on F22_Stock_Partitions.7z boot.img system.img product.img
           
-          if [ "$COMPRESSION_LEVEL" = "7z-Max" ]; then
-            echo "Compressing with 7z (LZMA2 Ultra)..."
-            # -mx=9 is maximum compression, -mmt=on uses all threads
-            7z a -t7z -m0=lzma2 -mx=9 -mmt=on "${ZIP_NAME}.7z" boot.img system.img product.img
-            echo "ARCHIVE_FILE=${ZIP_NAME}.7z" | tee -a "$GITHUB_ENV"
-            
-          elif [ "$COMPRESSION_LEVEL" = "zstd-Ultra" ]; then
-            echo "Compressing with Zstd (Ultra 22)..."
-            tar -cf "${ZIP_NAME}.tar" boot.img system.img product.img
-            zstd --ultra -22 -T0 "${ZIP_NAME}.tar"
-            rm "${ZIP_NAME}.tar"
-            echo "ARCHIVE_FILE=${ZIP_NAME}.tar.zst" | tee -a "$GITHUB_ENV"
-            
-          elif [ "$COMPRESSION_LEVEL" = "xz-Max" ]; then
-            echo "Compressing with XZ (Level 9)..."
-            tar -cf "${ZIP_NAME}.tar" boot.img system.img product.img
-            xz -9 -T0 -k "${ZIP_NAME}.tar"
-            rm "${ZIP_NAME}.tar"
-            echo "ARCHIVE_FILE=${ZIP_NAME}.tar.xz" | tee -a "$GITHUB_ENV"
-          fi
+          echo "Final archive size:"
+          ls -lh F22_Stock_Partitions.7z
           
-          ls -lh "$OUT_DIR"
+          # Pass the filename to the next step
+          echo "ARCHIVE_FILE=F22_Stock_Partitions.7z" >> $GITHUB_ENV
 
-      - name: Upload to Gofile (No Token)
+      - name: Upload to Gofile (Guest API)
         id: gofile_upload
         run: |
-          cd "$OUT_DIR"
-          FILE_TO_UPLOAD="${{ env.ARCHIVE_FILE }}"
+          cd OUT_DIR
+          echo "Uploading $ARCHIVE_FILE to Gofile..."
           
-          echo "Uploading $FILE_TO_UPLOAD to Gofile..."
+          # Post to Gofile API
+          RESPONSE=$(curl -s -X POST https://upload.gofile.io/uploadfile -F "file=@${ARCHIVE_FILE}")
           
-          # Gofile API Request (Guest upload)
-          RESPONSE=$(curl -s -X POST https://upload.gofile.io/uploadfile -F "file=@${FILE_TO_UPLOAD}")
-          
-          echo "Raw Response: $RESPONSE"
-          
-          # Extract the download page link using jq
+          # Extract the download page using jq
           DOWNLOAD_PAGE=$(echo "$RESPONSE" | jq -r '.data.downloadPage')
           
           if [ "$DOWNLOAD_PAGE" != "null" ] && [ -n "$DOWNLOAD_PAGE" ]; then
@@ -160,22 +104,22 @@ jobs:
             echo "Download Link: $DOWNLOAD_PAGE"
             echo "================================================="
             
-            # Export to job summary so you see it on GitHub Actions UI
-            echo "### ✅ F22 Stock Partitions Uploaded" >> $GITHUB_STEP_SUMMARY
-            echo "**Compression:** ${{ env.COMPRESSION_LEVEL }}" >> $GITHUB_STEP_SUMMARY
+            # Print to GitHub Actions Job Summary
+            echo "### ✅ F22 (SM-E225F) Stock Partitions Extracted" >> $GITHUB_STEP_SUMMARY
+            echo "**Files:** \`boot.img\`, \`system.img\`, \`product.img\`" >> $GITHUB_STEP_SUMMARY
+            echo "**Compression:** 7z LZMA2 Ultra (-mx=9)" >> $GITHUB_STEP_SUMMARY
             echo "**Download Link:** [Click Here to Download]($DOWNLOAD_PAGE)" >> $GITHUB_STEP_SUMMARY
             
-            # Create a file with the link so it can be downloaded as an artifact if needed
-            echo "$DOWNLOAD_PAGE" > "$OUT_DIR/GOFILE_LINK.txt"
+            # Save link as artifact for backup
+            echo "$DOWNLOAD_PAGE" > GOFILE_LINK.txt
           else
-            echo "❌ Upload failed. Checking response..."
+            echo "❌ Upload failed. Response:"
             echo "$RESPONSE" | jq .
             exit 1
           fi
 
-      - name: Upload Gofile Link Artifact (Backup)
+      - name: Upload Link Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Gofile-Link
-          path: OUT/GOFILE_LINK.txt
-          if-no-files-found: error
+          name: Gofile-Download-Link
+          path: OUT_DIR/GOFILE_LINK.txt
