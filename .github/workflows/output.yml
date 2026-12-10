@@ -1,0 +1,125 @@
+name: Extract F22 Stock Partitions & Upload to Gofile
+
+on:
+  workflow_dispatch:
+    inputs:
+      firmware_url:
+        description: 'Direct URL to the firmware .zip or .tar.md5'
+        required: true
+        type: string
+      gofile_token:
+        description: 'Optional: Gofile API Token (leave blank for guest upload)'
+        required: false
+        type: string
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tar unzip lz4 python3-pip zstd jq curl
+          pip install unsuper
+
+      - name: Download prebuilt lpunpack
+        run: |
+          wget https://github.com/Rprop/aosp15_partition_tools/releases/latest/download/linux_x86_64.zip -O lptools.zip
+          unzip lptools.zip
+          chmod +x lpunpack
+          sudo mv lpunpack /usr/local/bin/
+
+      - name: Download Firmware
+        run: |
+          URL="${{ github.event.inputs.firmware_url }}"
+          echo "Downloading firmware from: $URL"
+          wget --content-disposition "$URL" -O firmware_package
+          file firmware_package
+
+      - name: Extract outer archive
+        run: |
+          if file firmware_package | grep -q "Zip archive"; then
+            unzip firmware_package
+            FIRMWARE_TAR=$(find . -name "*.tar.md5" -o -name "*.tar" | head -n 1)
+          else
+            FIRMWARE_TAR="firmware_package"
+          fi
+          
+          echo "Extracting $FIRMWARE_TAR..."
+          tar -xvf "$FIRMWARE_TAR" --ignore-zeros || true
+
+      - name: Extract partitions
+        run: |
+          if [ -f "boot.img.lz4" ]; then
+            lz4 -d boot.img.lz4 boot.img
+          fi
+          
+          if [ -f "system.img" ] && [ -f "product.img" ]; then
+            echo "Direct partitions found."
+          elif [ -f "super.img.lz4" ]; then
+            echo "Unpacking super.img..."
+            lz4 -d super.img.lz4 super.img
+            lpunpack super.img
+          elif [ -f "super.img" ]; then
+            lpunpack super.img
+          else
+            echo "Could not find system.img, product.img, or super.img!"
+            ls -la
+            exit 1
+          fi
+
+      - name: Compress with Max Zstd
+        run: |
+          # Combine into a single tarball for maximum efficiency
+          tar -cf f22_partitions.tar boot.img system.img product.img
+          
+          # Compress using Ultra 22 and multi-threading
+          zstd --ultra -22 -T0 f22_partitions.tar
+          
+          # Show final compressed size
+          ls -lh f22_partitions.tar.zst
+
+      - name: Upload to Gofile
+        id: gofile_upload
+        run: |
+          # Upload the compressed archive
+          if [ -n "${{ github.event.inputs.gofile_token }}" ]; then
+            RESPONSE=$(curl -s -X POST https://upload.gofile.io/uploadfile \
+              -H "Authorization: Bearer ${{ github.event.inputs.gofile_token }}" \
+              -F "file=@f22_partitions.tar.zst")
+          else
+            # Guest upload
+            RESPONSE=$(curl -s -X POST https://upload.gofile.io/uploadfile \
+              -F "file=@f22_partitions.tar.zst")
+          fi
+          
+          echo "Raw Response: $RESPONSE"
+          
+          # Parse the download page URL from JSON using jq
+          DOWNLOAD_PAGE=$(echo "$RESPONSE" | jq -r '.data.downloadPage')
+          
+          if [ "$DOWNLOAD_PAGE" != "null" ] && [ -n "$DOWNLOAD_PAGE" ]; then
+            echo "================================================="
+            echo "UPLOAD SUCCESSFUL!"
+            echo "Download Link: $DOWNLOAD_PAGE"
+            echo "================================================="
+            # Export to job summary so it's easily visible
+            echo "### Gofile Upload Successful" >> $GITHUB_STEP_SUMMARY
+            echo "[Download Here]($DOWNLOAD_PAGE)" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "Upload failed. Checking response..."
+            echo "$RESPONSE" | jq .
+            exit 1
+          fi
+
+      # Optional: Keep artifact as a backup if you still want it
+      - name: Upload artifact (Backup)
+        uses: actions/upload-artifact@v4
+        with:
+          name: F22-Stock-Compressed
+          path: f22_partitions.tar.zst
+          if-no-files-found: error
