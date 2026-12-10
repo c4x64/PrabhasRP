@@ -56,7 +56,11 @@ jobs:
           
           for r in $REGIONS; do
             echo "=== Checking $r region ==="
+            # Don't fail on error - samloader throws exception on 403
+            set +e
             OUTPUT=$(samloader -m SM-E225F -r "$r" checkupdate 2>&1)
+            RET=$?
+            set -e
             echo "$OUTPUT"
             
             # Extract version from output (last non-empty line, first word)
@@ -74,7 +78,9 @@ jobs:
           if [ -z "$LATEST_VERSION" ] || [ "$LATEST_VERSION" = "No" ]; then
             echo "❌ Failed to get firmware version for all tested regions"
             echo "Trying without region filter (auto-detect)..."
+            set +e
             OUTPUT=$(samloader -m SM-E225F checkupdate 2>&1)
+            set -e
             echo "$OUTPUT"
             LATEST_VERSION=$(echo "$OUTPUT" | grep -v "^$" | tail -1 | awk '{print $1}')
             if [ -n "$LATEST_VERSION" ] && [ "$LATEST_VERSION" != "No" ]; then
@@ -92,9 +98,15 @@ jobs:
           # Download the firmware (samloader auto-decrypts)
           # Note: download may require IMEI, try without first
           if [ -n "$REGION" ]; then
+            set +e
             samloader -m SM-E225F -r "$REGION" download -v "$LATEST_VERSION" -O . 2>&1
+            RET=$?
+            set -e
           else
+            set +e
             samloader -m SM-E225F download -v "$LATEST_VERSION" -O . 2>&1
+            RET=$?
+            set -e
           fi
           
           # Find the downloaded zip
