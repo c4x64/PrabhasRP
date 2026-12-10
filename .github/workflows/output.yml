@@ -23,10 +23,7 @@ jobs:
           # Install samloader (modern Samsung firmware downloader)
           pip install git+https://github.com/samloader/samloader.git
           
-          # Install lpunpack (Python version from unix3dgforce) - download script directly
-          wget -q https://raw.githubusercontent.com/unix3dgforce/lpunpack/master/lpunpack.py -O /tmp/venv/bin/lpunpack
-          chmod +x /tmp/venv/bin/lpunpack
-          
+          # lpunpack is provided by android-sdk-libsparse-utils (already installed above)
           # Verify installations
           samloader --help
           lpunpack --help
