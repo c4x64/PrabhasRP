@@ -1,33 +1,56 @@
-name: Extract F22 Stock Partitions & Upload to Gofile
+name: Extract F22 Stock Partitions (Max Compress & Gofile)
 
 on:
   workflow_dispatch:
     inputs:
-      firmware_url:
-        description: 'Direct URL to the firmware .zip or .tar.md5'
+      TARGET_DEVICE:
+        description: "Target Device Model (e.g., SM-E225F)"
         required: true
-        type: string
-      gofile_token:
-        description: 'Optional: Gofile API Token (leave blank for guest upload)'
-        required: false
-        type: string
+        default: "SM-E225F"
+      
+      TARGET_DEVICE_DOWNLOAD_LINK:
+        description: "Direct download link to the Samsung firmware (.zip or .tar.md5)"
+        required: true
+
+      COMPRESSION_LEVEL:
+        description: "Select max compression type"
+        required: true
+        type: choice
+        options:
+          - "7z-Max"
+          - "zstd-Ultra"
+          - "xz-Max"
+        default: "7z-Max"
 
 jobs:
   extract:
-    runs-on: ubuntu-latest
+    name: Extracting Stock Partitions
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
-      - name: Install dependencies
+      - name: Set variables
         run: |
-          sudo apt-get update
-          sudo apt-get install -y tar unzip lz4 python3-pip zstd jq curl
-          pip install unsuper
+          echo "TARGET_DEVICE=${{ inputs.TARGET_DEVICE }}" | tee -a "$GITHUB_ENV"
+          echo "FW_LINK=${{ inputs.TARGET_DEVICE_DOWNLOAD_LINK }}" | tee -a "$GITHUB_ENV"
+          echo "COMPRESSION_LEVEL=${{ inputs.COMPRESSION_LEVEL }}" | tee -a "$GITHUB_ENV"
+          
+          echo "WORK_DIR=$(pwd)/WORK" | tee -a "$GITHUB_ENV"
+          echo "OUT_DIR=$(pwd)/OUT" | tee -a "$GITHUB_ENV"
+          
+          mkdir -p "$WORK_DIR" "$OUT_DIR"
 
-      - name: Download prebuilt lpunpack
+      - name: Install Dependencies
         run: |
+          sudo apt update
+          sudo apt install -y p7zip-full lz4 liblz4-1 liblz4-dev libzstd1 libzstd-dev build-essential \
+              android-sdk-libsparse-utils unzip jq curl wget xz-utils zstd pv
+          
+          # Download prebuilt lpunpack (for dynamic partitions)
           wget https://github.com/Rprop/aosp15_partition_tools/releases/latest/download/linux_x86_64.zip -O lptools.zip
           unzip lptools.zip
           chmod +x lpunpack
@@ -35,15 +58,17 @@ jobs:
 
       - name: Download Firmware
         run: |
-          URL="${{ github.event.inputs.firmware_url }}"
-          echo "Downloading firmware from: $URL"
-          wget --content-disposition "$URL" -O firmware_package
-          file firmware_package
+          echo "Downloading firmware from: $FW_LINK"
+          # Using pv for progress bar just like your Quantum script
+          wget -q --show-progress "$FW_LINK" -O "$WORK_DIR/firmware_package"
+          file "$WORK_DIR/firmware_package"
 
-      - name: Extract outer archive
+      - name: Extract Firmware Outer Archive
         run: |
+          cd "$WORK_DIR"
           if file firmware_package | grep -q "Zip archive"; then
-            unzip firmware_package
+            echo "Unzipping archive..."
+            7z x firmware_package
             FIRMWARE_TAR=$(find . -name "*.tar.md5" -o -name "*.tar" | head -n 1)
           else
             FIRMWARE_TAR="firmware_package"
@@ -52,54 +77,81 @@ jobs:
           echo "Extracting $FIRMWARE_TAR..."
           tar -xvf "$FIRMWARE_TAR" --ignore-zeros || true
 
-      - name: Extract partitions
+      - name: Extract Partitions (boot, system, product)
         run: |
-          if [ -f "boot.img.lz4" ]; then
-            lz4 -d boot.img.lz4 boot.img
-          fi
+          cd "$WORK_DIR"
           
-          if [ -f "system.img" ] && [ -f "product.img" ]; then
-            echo "Direct partitions found."
-          elif [ -f "super.img.lz4" ]; then
-            echo "Unpacking super.img..."
+          # 1. Extract boot.img
+          if [ -f "boot.img.lz4" ]; then
+            echo "Extracting boot.img.lz4..."
+            lz4 -d boot.img.lz4 "$OUT_DIR/boot.img"
+          fi
+
+          # 2. Extract super.img (if present, which it is for Android 13)
+          if [ -f "super.img.lz4" ]; then
+            echo "Extracting super.img.lz4..."
             lz4 -d super.img.lz4 super.img
+            echo "Unpacking super.img via lpunpack..."
             lpunpack super.img
           elif [ -f "super.img" ]; then
+            echo "Unpacking super.img via lpunpack..."
             lpunpack super.img
-          else
-            echo "Could not find system.img, product.img, or super.img!"
-            ls -la
-            exit 1
           fi
 
-      - name: Compress with Max Zstd
-        run: |
-          # Combine into a single tarball for maximum efficiency
-          tar -cf f22_partitions.tar boot.img system.img product.img
+          # 3. Move system.img and product.img to OUT_DIR
+          if [ -f "system.img" ]; then
+            mv system.img "$OUT_DIR/"
+          fi
           
-          # Compress using Ultra 22 and multi-threading
-          zstd --ultra -22 -T0 f22_partitions.tar
+          if [ -f "product.img" ]; then
+            mv product.img "$OUT_DIR/"
+          fi
           
-          # Show final compressed size
-          ls -lh f22_partitions.tar.zst
+          # Check if files exist
+          ls -lh "$OUT_DIR"
 
-      - name: Upload to Gofile
+      - name: Maximum Compression
+        run: |
+          cd "$OUT_DIR"
+          ZIP_NAME="${TARGET_DEVICE}_Stock_Partitions"
+          
+          if [ "$COMPRESSION_LEVEL" = "7z-Max" ]; then
+            echo "Compressing with 7z (LZMA2 Ultra)..."
+            # -mx=9 is maximum compression, -mmt=on uses all threads
+            7z a -t7z -m0=lzma2 -mx=9 -mmt=on "${ZIP_NAME}.7z" boot.img system.img product.img
+            echo "ARCHIVE_FILE=${ZIP_NAME}.7z" | tee -a "$GITHUB_ENV"
+            
+          elif [ "$COMPRESSION_LEVEL" = "zstd-Ultra" ]; then
+            echo "Compressing with Zstd (Ultra 22)..."
+            tar -cf "${ZIP_NAME}.tar" boot.img system.img product.img
+            zstd --ultra -22 -T0 "${ZIP_NAME}.tar"
+            rm "${ZIP_NAME}.tar"
+            echo "ARCHIVE_FILE=${ZIP_NAME}.tar.zst" | tee -a "$GITHUB_ENV"
+            
+          elif [ "$COMPRESSION_LEVEL" = "xz-Max" ]; then
+            echo "Compressing with XZ (Level 9)..."
+            tar -cf "${ZIP_NAME}.tar" boot.img system.img product.img
+            xz -9 -T0 -k "${ZIP_NAME}.tar"
+            rm "${ZIP_NAME}.tar"
+            echo "ARCHIVE_FILE=${ZIP_NAME}.tar.xz" | tee -a "$GITHUB_ENV"
+          fi
+          
+          ls -lh "$OUT_DIR"
+
+      - name: Upload to Gofile (No Token)
         id: gofile_upload
         run: |
-          # Upload the compressed archive
-          if [ -n "${{ github.event.inputs.gofile_token }}" ]; then
-            RESPONSE=$(curl -s -X POST https://upload.gofile.io/uploadfile \
-              -H "Authorization: Bearer ${{ github.event.inputs.gofile_token }}" \
-              -F "file=@f22_partitions.tar.zst")
-          else
-            # Guest upload
-            RESPONSE=$(curl -s -X POST https://upload.gofile.io/uploadfile \
-              -F "file=@f22_partitions.tar.zst")
-          fi
+          cd "$OUT_DIR"
+          FILE_TO_UPLOAD="${{ env.ARCHIVE_FILE }}"
+          
+          echo "Uploading $FILE_TO_UPLOAD to Gofile..."
+          
+          # Gofile API Request (Guest upload)
+          RESPONSE=$(curl -s -X POST https://upload.gofile.io/uploadfile -F "file=@${FILE_TO_UPLOAD}")
           
           echo "Raw Response: $RESPONSE"
           
-          # Parse the download page URL from JSON using jq
+          # Extract the download page link using jq
           DOWNLOAD_PAGE=$(echo "$RESPONSE" | jq -r '.data.downloadPage')
           
           if [ "$DOWNLOAD_PAGE" != "null" ] && [ -n "$DOWNLOAD_PAGE" ]; then
@@ -107,19 +159,23 @@ jobs:
             echo "UPLOAD SUCCESSFUL!"
             echo "Download Link: $DOWNLOAD_PAGE"
             echo "================================================="
-            # Export to job summary so it's easily visible
-            echo "### Gofile Upload Successful" >> $GITHUB_STEP_SUMMARY
-            echo "[Download Here]($DOWNLOAD_PAGE)" >> $GITHUB_STEP_SUMMARY
+            
+            # Export to job summary so you see it on GitHub Actions UI
+            echo "### ✅ F22 Stock Partitions Uploaded" >> $GITHUB_STEP_SUMMARY
+            echo "**Compression:** ${{ env.COMPRESSION_LEVEL }}" >> $GITHUB_STEP_SUMMARY
+            echo "**Download Link:** [Click Here to Download]($DOWNLOAD_PAGE)" >> $GITHUB_STEP_SUMMARY
+            
+            # Create a file with the link so it can be downloaded as an artifact if needed
+            echo "$DOWNLOAD_PAGE" > "$OUT_DIR/GOFILE_LINK.txt"
           else
-            echo "Upload failed. Checking response..."
+            echo "❌ Upload failed. Checking response..."
             echo "$RESPONSE" | jq .
             exit 1
           fi
 
-      # Optional: Keep artifact as a backup if you still want it
-      - name: Upload artifact (Backup)
+      - name: Upload Gofile Link Artifact (Backup)
         uses: actions/upload-artifact@v4
         with:
-          name: F22-Stock-Compressed
-          path: f22_partitions.tar.zst
+          name: Gofile-Link
+          path: OUT/GOFILE_LINK.txt
           if-no-files-found: error
