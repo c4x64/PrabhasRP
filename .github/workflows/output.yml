@@ -7,32 +7,65 @@ jobs:
   extract:
     name: Extracting F22 Stock Partitions
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
 
     steps:
       - name: Install Dependencies
         run: |
           sudo apt update
           sudo apt install -y p7zip-full lz4 liblz4-1 liblz4-dev libzstd1 libzstd-dev build-essential \
-              android-sdk-libsparse-utils unzip jq curl wget xz-utils zstd python3 python3-pip
+              android-sdk-libsparse-utils unzip jq curl wget xz-utils zstd python3 python3-pip python3-venv
           
-          pip install requests tqdm pycryptodomex
+          # Install samloader (modern Samsung firmware downloader)
+          pip3 install --break-system-packages git+https://github.com/samloader/samloader.git
           
-          # Download prebuilt lpunpack (for extracting system/product from super.img)
-          wget -q https://github.com/Rprop/aosp15_partition_tools/releases/latest/download/linux_x86_64.zip -O lptools.zip
-          unzip -q lptools.zip
-          chmod +x lpunpack
-          sudo mv lpunpack /usr/local/bin/
+          # Install lpunpack (Python version from unix3dgforce)
+          pip3 install --break-system-packages git+https://github.com/unix3dgforce/lpunpack.git
+          
+          # Verify installations
+          samloader --help
+          lpunpack --help
 
       - name: Download Latest F22 Firmware
         run: |
           echo "Fetching latest firmware for SM-E225F..."
-          wget -q https://raw.githubusercontent.com/jesec/samfirm.py/master/samfirm.py
           
           # Try INS (India) first, if it fails, fallback to BKD (Bangladesh)
-          python3 samfirm.py -m SM-E225F -r INS -d . || python3 samfirm.py -m SM-E225F -r BKD -d .
+          # samloader checkupdate doesn't need IMEI, download does
+          # We'll use checkupdate first to get the latest version, then download
           
-          # Rename to a standard name for extraction
-          mv *.zip firmware.zip || mv *.tar.md5 firmware.zip
+          # Get latest firmware version for INS region
+          LATEST_VERSION=$(samloader -m SM-E225F -r INS checkupdate 2>/dev/null | tail -1 | awk '{print $1}')
+          
+          if [ -z "$LATEST_VERSION" ] || [ "$LATEST_VERSION" = "No" ]; then
+            echo "INS region failed, trying BKD..."
+            LATEST_VERSION=$(samloader -m SM-E225F -r BKD checkupdate 2>/dev/null | tail -1 | awk '{print $1}')
+            REGION="BKD"
+          else
+            REGION="INS"
+          fi
+          
+          if [ -z "$LATEST_VERSION" ] || [ "$LATEST_VERSION" = "No" ]; then
+            echo "❌ Failed to get firmware version for both INS and BKD"
+            exit 1
+          fi
+          
+          echo "Latest version: $LATEST_VERSION (region: $REGION)"
+          
+          # Download the firmware (samloader auto-decrypts)
+          samloader -m SM-E225F -r "$REGION" download -v "$LATEST_VERSION" -O .
+          
+          # Find the downloaded zip
+          FIRMWARE_ZIP=$(find . -name "SM-E225F_${REGION}_*.zip" -o -name "SM-E225F_${REGION}_*.zip.enc*" | head -n 1)
+          
+          if [ -z "$FIRMWARE_ZIP" ]; then
+            echo "❌ Firmware zip not found"
+            ls -la
+            exit 1
+          fi
+          
+          echo "Downloaded: $FIRMWARE_ZIP"
+          mv "$FIRMWARE_ZIP" firmware.zip
           file firmware.zip
 
       - name: Extract Partitions (boot, system, product)
@@ -51,6 +84,8 @@ jobs:
           if [ -f "boot.img.lz4" ]; then
             echo "Decompressing boot.img.lz4..."
             lz4 -d boot.img.lz4 OUT_DIR/boot.img
+          elif [ -f "boot.img" ]; then
+            cp boot.img OUT_DIR/
           fi
 
           # 2. Extract super.img (Dynamic partitions)
@@ -58,18 +93,31 @@ jobs:
             echo "Decompressing super.img.lz4..."
             lz4 -d super.img.lz4 super.img
             echo "Unpacking super.img..."
-            lpunpack super.img
+            lpunpack super.img OUT_DIR/
           elif [ -f "super.img" ]; then
             echo "Unpacking super.img..."
-            lpunpack super.img
+            lpunpack super.img OUT_DIR/
           fi
 
-          # 3. Move system and product to OUT_DIR
-          [ -f "system.img" ] && mv system.img OUT_DIR/
-          [ -f "product.img" ] && mv product.img OUT_DIR/
+          # 3. Move system and product to OUT_DIR (lpunpack extracts to OUT_DIR already)
+          # lpunpack extracts partitions like system.img, product.img, vendor.img etc. to the output dir
+          # Rename them to match expected names if needed
+          cd OUT_DIR
+          for f in system_*.img; do
+            if [ -f "$f" ]; then
+              mv "$f" system.img
+              break
+            fi
+          done
+          for f in product_*.img; do
+            if [ -f "$f" ]; then
+              mv "$f" product.img
+              break
+            fi
+          done
           
           echo "Extracted files:"
-          ls -lh OUT_DIR/
+          ls -lh
 
       - name: Compress with Max 7-Zip (LZMA2 Ultra)
         run: |
@@ -84,19 +132,29 @@ jobs:
           # Pass the filename to the next step
           echo "ARCHIVE_FILE=F22_Stock_Partitions.7z" >> $GITHUB_ENV
 
-      - name: Upload to Gofile (Guest API)
+      - name: Upload to Gofile (Guest API - Updated for v3 API)
         id: gofile_upload
         run: |
           cd OUT_DIR
           echo "Uploading $ARCHIVE_FILE to Gofile..."
           
-          # Post to Gofile API
-          RESPONSE=$(curl -s -X POST https://upload.gofile.io/uploadfile -F "file=@${ARCHIVE_FILE}")
+          # Get upload server (new API requirement)
+          SERVER_RESPONSE=$(curl -s https://api.gofile.io/servers)
+          UPLOAD_SERVER=$(echo "$SERVER_RESPONSE" | jq -r '.data.servers[0].name // "upload.gofile.io"')
           
-          # Extract the download page using jq
-          DOWNLOAD_PAGE=$(echo "$RESPONSE" | jq -r '.data.downloadPage')
+          echo "Using upload server: $UPLOAD_SERVER"
           
-          if [ "$DOWNLOAD_PAGE" != "null" ] && [ -n "$DOWNLOAD_PAGE" ]; then
+          # Upload file (new API endpoint)
+          RESPONSE=$(curl -s -X POST "https://${UPLOAD_SERVER}/uploadfile" -F "file=@${ARCHIVE_FILE}")
+          
+          echo "Response: $RESPONSE"
+          
+          # Extract download info from new API response format
+          # New format: {"status":"ok","data":{"guestToken":"...","parentFolder":"...","files":[{"id":"...","name":"...","size":...,"md5":"...","downloadPage":"..."}]}}
+          DOWNLOAD_PAGE=$(echo "$RESPONSE" | jq -r '.data.files[0].downloadPage // .data.downloadPage // empty')
+          GUEST_TOKEN=$(echo "$RESPONSE" | jq -r '.data.guestToken // empty')
+          
+          if [ -n "$DOWNLOAD_PAGE" ] && [ "$DOWNLOAD_PAGE" != "null" ]; then
             echo "================================================="
             echo "UPLOAD SUCCESSFUL!"
             echo "Download Link: $DOWNLOAD_PAGE"
@@ -110,6 +168,9 @@ jobs:
             
             # Save link as artifact for backup
             echo "$DOWNLOAD_PAGE" > GOFILE_LINK.txt
+            if [ -n "$GUEST_TOKEN" ] && [ "$GUEST_TOKEN" != "null" ]; then
+              echo "$GUEST_TOKEN" > GOFILE_GUEST_TOKEN.txt
+            fi
           else
             echo "❌ Upload failed. Response:"
             echo "$RESPONSE" | jq .
@@ -120,4 +181,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Gofile-Download-Link
-          path: OUT_DIR/GOFILE_LINK.txt
+          path: |
+            OUT_DIR/GOFILE_LINK.txt
+            OUT_DIR/GOFILE_GUEST_TOKEN.txt
